@@ -48,6 +48,7 @@ use crate::alsa;
 use libc::{c_int, c_short, c_uint, c_void, pollfd, ssize_t, timespec};
 use std::convert::Infallible;
 use std::ffi::{CStr, CString};
+use std::io::IsTerminal;
 use std::marker::PhantomData;
 use std::mem::size_of;
 use std::str::FromStr;
@@ -169,6 +170,7 @@ impl PCM {
         // };
         // v.map(|_| PCM(r, cell::Cell::new(false)))
         println!("======= here 2");
+        //
 
         catch(|| {
             let result = acheck!(snd_pcm_open(&mut r, name.as_ptr(), stream, flags))
@@ -449,13 +451,13 @@ where
     F: FnMut() -> Result<PCM>,
 {
     use std::fs::File;
-    use std::io::prelude::BufRead;
-    use std::io::BufReader;
+    use std::io::{BufReader, Read}; // Read for read_to_string
     use std::os::unix::io::FromRawFd;
 
     extern "C" {
         fn pipe(fd: *mut i32) -> i32;
         fn close(fd: i32) -> i32;
+        fn dup(fd: i32) -> i32;
         fn dup2(old_fd: i32, new_fd: i32) -> i32;
     }
 
@@ -466,34 +468,51 @@ where
     // Creates a pipe of standard error (2) which writes on a file descriptor that can be read on;
     // returns if unsucessful.
     let mut pipefd = [-1; 2];
-    if unsafe { pipe(&mut pipefd[0]) } == -1 {
-        eprintln!("Unable to create pipe for stderr");
-        panic!();
+    if unsafe { pipe(pipefd.as_mut_ptr()) } == -1 {
+        panic!("Unable to create pipe for stderr");
     }
 
     // Creates a file that reads from the pipe
     let file = unsafe { File::from_raw_fd(pipefd[PIPE_READ]) };
 
-    // Redirects the pipe to the file; returns if unsucessful
-    if unsafe { dup2(pipefd[PIPE_WRITE], STDERR_FILENO) } == -1 {
-        eprintln!("Unable to redirect pipe to file");
-        panic!();
+    // Save current stderr, then redirect stderr -> pipe write end
+    let saved_stderr = unsafe { dup(STDERR_FILENO) };
+    if saved_stderr == -1 {
+        unsafe { close(pipefd[PIPE_WRITE]) };
+        panic!("dup(stderr) failed");
     }
 
-    // Runs the code that writes to stderr
+    // Redirects the pipe to the file; panics if unsuccessful
+    if unsafe { dup2(pipefd[PIPE_WRITE], STDERR_FILENO) } == -1 {
+        unsafe {
+            close(saved_stderr);
+            close(pipefd[PIPE_WRITE]);
+        }
+        panic!("dup2(pipe_write -> stderr) failed");
+    }
+
+    // We no longer need our own copy of pipe write end; FD 2 now points at it.
+    unsafe { close(pipefd[PIPE_WRITE]) };
+
+    // code that writes out to stderr
     let result = f();
 
-    // Prints the first line of the stderr
-    let reader = BufReader::new(file);
-    let line = reader.lines().next().unwrap().unwrap();
-    if line != "" {
-        println!("stderr: {:?}", line);
+    // Restore stderr so the pipe's writer is gone and EOF can be observed
+    if unsafe { dup2(saved_stderr, STDERR_FILENO) } == -1 {
+        unsafe { close(saved_stderr) };
+        panic!("failed to restore stderr");
     }
+    unsafe { close(saved_stderr) };
 
-    // Closes stderr
-    unsafe {
-        close(pipefd[PIPE_WRITE]);
-    };
+    // read everything written to the pipe
+    let mut reader = BufReader::new(file);
+    let mut captured = String::new();
+    // read_to_string returns when writer is closed (EOF) — which we ensured above.
+    let _ = reader.read_to_string(&mut captured);
+
+    if !captured.is_empty() {
+        eprintln!("captured stderr from call:\n{}", captured.trim_end());
+    }
 
     result
 }
