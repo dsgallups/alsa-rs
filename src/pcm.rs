@@ -446,6 +446,8 @@ impl poll::Descriptors for PCM {
     }
 }
 
+// Keeping imports/code around for suggestions on handling this case
+#[expect(dead_code, unused_imports)]
 fn catch<F>(mut f: F) -> Result<PCM>
 where
     F: FnMut() -> Result<PCM>,
@@ -469,26 +471,30 @@ where
     // returns if unsucessful.
     let mut pipefd = [-1; 2];
     if unsafe { pipe(pipefd.as_mut_ptr()) } == -1 {
-        panic!("Unable to create pipe for stderr");
+        //Can't create pipe for stdder. just run the function
+        return f();
     }
 
+    // @reviewers: Can do some error handling here. suggestions?
     // Creates a file that reads from the pipe
-    let file = unsafe { File::from_raw_fd(pipefd[PIPE_READ]) };
+    //let file = unsafe { File::from_raw_fd(pipefd[PIPE_READ]) };
 
     // Save current stderr, then redirect stderr -> pipe write end
     let saved_stderr = unsafe { dup(STDERR_FILENO) };
     if saved_stderr == -1 {
+        // can't save; close write end and just run f
         unsafe { close(pipefd[PIPE_WRITE]) };
-        panic!("dup(stderr) failed");
+        return f();
     }
 
     // Redirects the pipe to the file; panics if unsuccessful
     if unsafe { dup2(pipefd[PIPE_WRITE], STDERR_FILENO) } == -1 {
+        //redirection failed. close fds and run f;
         unsafe {
             close(saved_stderr);
             close(pipefd[PIPE_WRITE]);
         }
-        panic!("dup2(pipe_write -> stderr) failed");
+        return f();
     }
 
     // We no longer need our own copy of pipe write end; FD 2 now points at it.
@@ -497,22 +503,23 @@ where
     // code that writes out to stderr
     let result = f();
 
-    // Restore stderr so the pipe's writer is gone and EOF can be observed
+    // Restore stderr so the pipe's writer is gone and EOF can be observed.
     if unsafe { dup2(saved_stderr, STDERR_FILENO) } == -1 {
-        unsafe { close(saved_stderr) };
-        panic!("failed to restore stderr");
+        eprintln!("Failed to restore stderr!");
     }
     unsafe { close(saved_stderr) };
 
     // read everything written to the pipe
-    let mut reader = BufReader::new(file);
-    let mut captured = String::new();
-    // read_to_string returns when writer is closed (EOF) — which we ensured above.
-    let _ = reader.read_to_string(&mut captured);
+    //
+    // @reviewers: Can do some error handling here. suggestions?
+    // let mut reader = BufReader::new(file);
+    // let mut captured = String::new();
+    // // read_to_string returns when writer is closed (EOF) — which we ensured above.
+    // let _ = reader.read_to_string(&mut captured);
 
-    if !captured.is_empty() {
-        eprintln!("captured stderr from call:\n{}", captured.trim_end());
-    }
+    // if !captured.is_empty() {
+    //     eprintln!("captured stderr from call:\n{}", captured.trim_end());
+    // }
 
     result
 }
